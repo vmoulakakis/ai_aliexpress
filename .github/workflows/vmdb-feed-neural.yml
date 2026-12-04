@@ -7,6 +7,7 @@ on:
       - '.github/workflows/vmdb-feed-neural.yml'
       - 'workers/vmdb/vmdb_feed_neural.py'
       - 'workers/vmdb/vmdb_validity.py'
+      - 'workers/vmdb/vmdb_demand_rank.py'
   schedule:
     - cron: '33 3 * * *'
 permissions:
@@ -16,7 +17,26 @@ concurrency:
   group: vmdb-feed-neural
   cancel-in-progress: false
 jobs:
+  demand-ranking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install requests==2.32.5 transformers==4.55.4
+      - run: python workers/vmdb/vmdb_demand_rank.py
   embeddings:
+    needs: demand-ranking
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -48,7 +68,7 @@ jobs:
       - run: pip install requests==2.32.5 ijson==3.3.0
       - run: python workers/vmdb/vmdb_feed_neural.py feed
   semantic-validity:
-    needs: embeddings
+    needs: demand-ranking
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
