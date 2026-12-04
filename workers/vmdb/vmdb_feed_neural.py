@@ -61,8 +61,40 @@ def finish(action, run_id, state, reason):
         return False
     return True
 
+def download_snapshot(url, path, deadline):
+    """Download one stable local snapshot before slow database writes."""
+    import shutil
+    max_bytes = min(4 * 1024**3, max(0, shutil.disk_usage(os.path.dirname(path)).free - 1024**3))
+    for attempt in range(3):
+        try:
+            if time.monotonic() >= deadline:
+                raise WorkerError("download_budget")
+            with SESSION.get(url, stream=True, allow_redirects=False, timeout=(20, 90),
+                             headers={"Accept": "application/json"}) as response:
+                if response.status_code != 200:
+                    raise WorkerError("feed_http_" + str(response.status_code))
+                written = 0
+                with open(path, "wb") as file:
+                    for chunk in response.iter_content(chunk_size=256 * 1024):
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise WorkerError("snapshot_disk_guard")
+                        if time.monotonic() >= deadline:
+                            raise WorkerError("download_budget")
+                        file.write(chunk)
+                if not written:
+                    raise WorkerError("empty_feed")
+                print(json.dumps({"snapshot_bytes": written, "attempt": attempt + 1}), flush=True)
+                return
+        except requests.RequestException as exc:
+            print("download_transport_retry:", type(exc).__name__, flush=True)
+            if attempt == 2 or time.monotonic() >= deadline:
+                raise WorkerError("feed_transport_exhausted") from None
+            time.sleep(2 ** attempt)
+    raise WorkerError("feed_transport_exhausted")
+
 def feed():
-    import ijson, io
+    import ijson, tempfile
     d = call("feed_start")
     run_id, url = d["run_id"], d["feed_url"]
     state, reason, scanned = "failed", "feed_error", 0
@@ -71,45 +103,45 @@ def feed():
     def flush():
         nonlocal batch, size
         if batch:
-            call("feed_batch", run_id=run_id, scanned=scanned, rows=batch)
+            result = call("feed_batch", run_id=run_id, scanned=scanned, rows=batch)
             batch, size = [], 0
             if scanned % 5000 < 200:
-                print(json.dumps({"scanned": scanned}), flush=True)
+                print(json.dumps({"scanned": scanned, "accepted": result.get("accepted")}), flush=True)
     try:
         p = urlparse(url)
         if p.scheme != "https" or p.hostname != "affiliate.linkwi.se" or p.username or p.password:
             raise WorkerError("invalid_feed_host")
-        with SESSION.get(url, stream=True, allow_redirects=False, timeout=(20, 90), headers={"Accept": "application/json"}) as response:
-            if response.status_code != 200:
-                raise WorkerError("feed_http_" + str(response.status_code))
-            response.raw.decode_content = True
-            raw = io.BufferedReader(response.raw, buffer_size=65536)
-            head = raw.peek(4096).lstrip()
-            if head.startswith(b"["):
-                prefix = "item"
-            else:
-                m = re.match(rb'\{\s*"(products|items|data)"\s*:\s*\[', head)
-                if not m:
-                    raise WorkerError("unsupported_feed_shape")
-                prefix = m.group(1).decode() + ".item"
-            for item in ijson.items(raw, prefix, use_float=True):
-                item_bytes = len(json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-                if item_bytes > 600000:
-                    raise WorkerError("oversized_feed_record")
-                if batch and (len(batch) >= 150 or size + item_bytes > 1200000):
+        with tempfile.TemporaryDirectory(prefix="vmdb-feed-") as temp:
+            path = os.path.join(temp, "snapshot.json")
+            download_snapshot(url, path, start + 900)
+            with open(path, "rb") as raw:
+                head = raw.read(4096).lstrip()
+                raw.seek(0)
+                if head.startswith(b"["):
+                    prefix = "item"
+                else:
+                    m = re.match(rb'\{\s*"(products|items|data)"\s*:\s*\[', head)
+                    if not m:
+                        raise WorkerError("unsupported_feed_shape")
+                    prefix = m.group(1).decode() + ".item"
+                for item in ijson.items(raw, prefix, use_float=True):
+                    item_bytes = len(json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                    if item_bytes > 600000:
+                        raise WorkerError("oversized_feed_record")
+                    if batch and (len(batch) >= 150 or size + item_bytes > 1200000):
+                        flush()
+                    batch.append(item)
+                    size += item_bytes
+                    scanned += 1
+                    if time.monotonic() - start > 2400:
+                        flush()
+                        state, reason = "partial", "runtime_budget"
+                        break
+                else:
                     flush()
-                batch.append(item)
-                size += item_bytes
-                scanned += 1
-                if time.monotonic() - start > 2400:
-                    flush()
-                    state, reason = "partial", "runtime_budget"
-                    break
-            else:
-                flush()
-                if scanned == 0:
-                    raise WorkerError("empty_feed")
-                state, reason = "completed", "stream_end"
+                    if scanned == 0:
+                        raise WorkerError("empty_feed")
+                    state, reason = "completed", "stream_end"
     except WorkerError as e:
         reason = str(e)
         state = "partial" if reason == "storage_guard" else "failed"
@@ -120,6 +152,7 @@ def feed():
         ok = finish("feed_finish", run_id, state, reason)
     if state == "failed" or not ok:
         raise SystemExit(1)
+
 
 def embeddings():
     import torch
