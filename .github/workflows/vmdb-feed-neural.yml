@@ -1,0 +1,48 @@
+name: VMDB Feed and Multilingual Neural Intelligence
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/vmdb-feed-neural.yml'
+      - 'workers/vmdb/vmdb_feed_neural.py'
+  schedule:
+    - cron: '33 3 * * *'
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: vmdb-feed-neural
+  cancel-in-progress: false
+jobs:
+  embeddings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install requests==2.32.5 transformers==4.55.4
+      - run: python workers/vmdb/vmdb_feed_neural.py embeddings
+  linkwise-stream:
+    needs: embeddings
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.5 ijson==3.3.0
+      - run: python workers/vmdb/vmdb_feed_neural.py feed
