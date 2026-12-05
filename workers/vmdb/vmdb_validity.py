@@ -3,9 +3,7 @@ import hashlib, ipaddress, json, re, socket, time
 from urllib.parse import urlparse, urljoin
 from urllib.robotparser import RobotFileParser
 import requests
-import torch
-from bs4 import BeautifulSoup
-from transformers import AutoModel, AutoTokenizer
+from validity_parser import parse
 from vmdb_feed_neural import call, MODEL, REVISION
 
 UA = "VMDBProductResearch/1.0"
@@ -66,49 +64,9 @@ def allowed(url, domain):
     v=ROBOTS[domain]
     return v if isinstance(v,bool) else v.can_fetch(UA,url)
 
-def walk(x):
-    if isinstance(x,dict):
-        yield x
-        for v in x.values():
-            yield from walk(v)
-    elif isinstance(x,list):
-        for v in x:
-            yield from walk(v)
-
-def kind(x,t):
-    types=x.get("@type",[])
-    return t in ([types] if isinstance(types,str) else types)
-
-def parse(body):
-    soup=BeautifulSoup(body,"html.parser")
-    products=[]
-    for tag in soup.find_all("script",type="application/ld+json"):
-        try:
-            products.extend(x for x in walk(json.loads(tag.get_text())) if kind(x,"Product"))
-        except (ValueError,TypeError):
-            continue
-    unique={json.dumps(x,sort_keys=True,ensure_ascii=False):x for x in products}
-    products=list(unique.values())
-    if len(products)!=1:
-        return {"product_offer_unambiguous":False,"page_product_count":len(products)}
-    p=products[0]; o=p.get("offers",[])
-    if isinstance(o,dict): o=[o]
-    if not isinstance(o,list) or len(o)!=1 or not isinstance(o[0],dict) or not kind(o[0],"Offer"):
-        return {"product_offer_unambiguous":False,"page_product_count":1}
-    o=o[0]
-    ids=[str(p[k])[:150] for k in ("sku","mpn","gtin","gtin13","gtin14","productID") if isinstance(p.get(k),(str,int))]
-    control=False
-    for b in soup.select("button, input[type=submit], [role=button]"):
-        if b.has_attr("disabled") or b.has_attr("hidden") or b.get("aria-disabled")=="true" or b.get("aria-hidden")=="true" or b.get("type")=="hidden":
-            continue
-        if any(a.has_attr("hidden") or a.get("aria-hidden")=="true" for a in b.parents if getattr(a,"attrs",None) is not None):
-            continue
-        label=" ".join([b.get_text(" ",strip=True),str(b.get("value","")),str(b.get("aria-label",""))]).lower()
-        if re.search(r"add to (cart|basket)|προσθήκη\s+στο\s+καλάθι|προσθεσε\s+στο\s+καλαθι|πρόσθεσε\s+στο\s+καλάθι",label):
-            control=True;break
-    return {"product_offer_unambiguous":True,"page_product_name":str(p.get("name",""))[:300],"page_identifiers":ids,"availability":str(o.get("availability",""))[:100],"currency":str(o.get("priceCurrency",""))[:10],"price":str(o.get("price",""))[:40],"price_valid_until":str(o.get("priceValidUntil",""))[:80],"order_control_present":control}
-
 def main():
+    import torch
+    from transformers import AutoModel, AutoTokenizer
     data=call("validity_batch")
     rows=data["rows"]
     if not rows:
@@ -144,7 +102,7 @@ def main():
             status,url,body,state=fetch(r["direct_url"],domain)
             ev.update(final_url=url,http_status=status,access_state=state)
             if state=="ok":
-                ev.update(parse(body),page_sha256=hashlib.sha256(body).hexdigest())
+                ev.update(parse(body,[r.get("sku"),r.get("source_product_id")],url),page_sha256=hashlib.sha256(body).hexdigest())
                 if ev.get("page_product_name"):
                     a,b=embed(["query: "+r["title"],"passage: "+ev["page_product_name"]])
                     ev["semantic_similarity"]=float(a@b)
@@ -160,8 +118,28 @@ def main():
     if counts.get("commit_error",0):
         raise SystemExit(1)
 
+def probe(url, expected):
+    domain=host(url)
+    status,final,body,state=fetch(url,domain)
+    result={"probe_state":state,"http_status":status,"checkout_executed":False,"affiliate_click_executed":False}
+    if state=="ok":
+        result.update(parse(body,expected,final))
+        result["page_sha256"]=hashlib.sha256(body).hexdigest()
+    print(json.dumps(result,ensure_ascii=False))
+
+
 if __name__=="__main__":
-    try: main()
+    try:
+        import sys
+        if len(sys.argv)>1:
+            import argparse
+            parser=argparse.ArgumentParser(description="Read-only approved-merchant structured-data probe")
+            parser.add_argument("--probe",required=True)
+            parser.add_argument("--expected-id",action="append",default=[])
+            args=parser.parse_args()
+            probe(args.probe,args.expected_id)
+        else:
+            main()
     except Exception as exc:
         print("validity_worker_error",type(exc).__name__,flush=True)
         raise SystemExit(1) from None
