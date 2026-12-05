@@ -26,7 +26,10 @@ Deno.serve(async req=>{
  }
  // The embedding anti-join otherwise repeatedly scans the expanded catalog.
  // EXPLAIN ANALYZE verified the same read with hash joins in 13.67s.
- if(b.action==="embed_batch")await tx`set local enable_nestloop='off'`;
+ if(b.action==="embed_batch"||b.action==="embed_commit"){
+ await tx`set local enable_nestloop='off'`;
+ await tx`set local jit='off'`;
+ }
  if(b.action==="feed_start"){
  await tx`select pg_advisory_xact_lock(846120291)`;
  const [existing]=await tx`select id from affiliate_os_private.linkwise_live_runs_v2 where source_key='programs_all' and http_meta->>'github_run_id'=${runKey} and state='running' limit 1`;
@@ -174,9 +177,11 @@ Deno.serve(async req=>{
  }
  if(!Array.isArray(b.rows)||b.rows.length<1||b.rows.length>64)return {error:"invalid_vectors"};
  const rr=[];for(const x of b.rows){if(!uuid(x.workspace_id)||typeof x.document_key!=="string"||x.document_key.length>250||!/^[a-f0-9]{32}$/.test(x.content_sha||"")||!Array.isArray(x.embedding)||x.embedding.length!==384||x.embedding.some((v:any)=>typeof v!=="number"||!Number.isFinite(v)||Math.abs(v)>1))return {error:"invalid_vector"};const norm=Math.sqrt(x.embedding.reduce((a:number,v:number)=>a+v*v,0));if(norm<.98||norm>1.02)return {error:"vector_norm"};rr.push({workspace_id:x.workspace_id,document_key:x.document_key,content_sha:x.content_sha,embedding_text:JSON.stringify(x.embedding)})}
- const inserted=await tx`with incoming as (select * from jsonb_to_recordset(${tx.json(rr)}::jsonb) i(workspace_id uuid,document_key text,content_sha text,embedding_text text))
+ const inserted=await tx`with current_source as materialized (
+ select workspace_id,document_key,source_kind,title,content_sha from vmdb_workspace.neural_source_v1
+ ), incoming as (select * from jsonb_to_recordset(${tx.json(rr)}::jsonb) i(workspace_id uuid,document_key text,content_sha text,embedding_text text))
  insert into vmdb_workspace.neural_documents_v1(workspace_id,document_key,source_kind,title,content_sha,model,embedding)
- select d.workspace_id,d.document_key,d.source_kind,d.title,d.content_sha,${MODEL},i.embedding_text::extensions.vector(384) from vmdb_workspace.neural_source_v1 d join incoming i using(workspace_id,document_key,content_sha)
+ select d.workspace_id,d.document_key,d.source_kind,d.title,d.content_sha,${MODEL},i.embedding_text::extensions.vector(384) from current_source d join incoming i using(workspace_id,document_key,content_sha)
  on conflict(workspace_id,document_key,model) do update set content_sha=excluded.content_sha,source_kind=excluded.source_kind,title=excluded.title,embedding=excluded.embedding,embedded_at=now() returning document_key`;
  await tx`update vmdb_workspace.neural_worker_runs_v1 set processed=processed+${inserted.length} where id=${r.id}`;
  return {status:"stored",accepted:inserted.length};
