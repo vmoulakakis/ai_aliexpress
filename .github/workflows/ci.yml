@@ -25,3 +25,5 @@ jobs:
         run: deno check --node-modules-dir=auto supabase/functions/ai-aliexpress-worker-gateway/index.ts
       - name: Check direct AliExpress gateway
         run: deno check --node-modules-dir=auto supabase/functions/direct-aliexpress/index.ts
+      - name: Check bounded VMDB neural gateway
+        run: deno check --node-modules-dir=auto supabase/functions/vmdb-feed-neural-gateway-v1/index.ts
