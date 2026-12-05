@@ -9,3 +9,12 @@ Requested rerun only for failed embedding job145675553785 of run47519771829, aft
 Real persisted data verified: neural_documents_v1 increased3737→3779 (+42); latest embedded_at2026-12-05T15:13:00.600009Z. This is a real successful vector write, not just green CI. It does NOT certify product/merchant eligibility. Do not retry this successful embedding incident or cancel/restart the downstream feed. Inspect that separate feed's actual terminal state later.
 
 Previous failures: attempt3 of47451775831 and attempt1 of47519771829 used gatewayv9 and timed out in embed_commit (SQLSTATE57014), processed0. Old failure emails are superseded by this verified attempt2. Rollback source302619649b279d3f7c2e1c6efcd5f16db6c49ca4 (v9) is available if a genuine regression is observed.
+
+
+## Downstream feed terminal evidence — 2026-12-05
+
+GitHub run47519771829 attempt2 finished success, including linkwise-stream job145720198343. The DATA outcome is PARTIAL, not a fully ingested/eligible portfolio. Canonical run e7b5291c-73d6-4259-b4e8-63ce55a31638 started15:13:44.594388Z and finished15:53:55.109477Z: statepartial, termination_reasonruntime_budget, scanned64951, accepted0, eur_eligible0. Diagnostics: gate_rejected64951, validity_rejected64089, stock_rejected26957, route_rejected0, identity_rejected0 (categories overlap). Logs contain no transport/runtime errors; the existing40-minute budget ended this scan.
+
+Read-only source investigation: stored Linkwise rows40250, latest_observed2026-12-04T21:31:35.625Z;38182 have no expiry,1724 have future valid_to, and zero satisfy current stock/validity/route gates together. Merchant validity checks total27:9blocked withHTTP403 and18needs_review withHTTP200. The latter have Product-count0(9checks) or5–7(9checks), so the current exactly-one-Product parser stops before claiming identity/stock/orderability. Multiple nodes may be variants or recommendations; no safe primary/variant identity was proved. Do not loosen these gates or promote HOLD to approved merely to fill the queue.
+
+Commercial supply remains OPEN/PARTIAL. The bounded worker starts a fresh snapshot scan from the beginning; blindly repeating the same prefix is not a verified remedy. Further work needs targeted source/primary-product evidence and bounded validation, without touching the now-successful embeddings stage or fabricating current offers. No merchant/product was approved, no post created, no credentials changed and no new provider/cost introduced in this check. Existing PISIPOUK/Commerce provider blockers unchanged.
