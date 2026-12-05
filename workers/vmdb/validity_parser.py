@@ -81,3 +81,28 @@ def parse(body, expected_identifiers=(), page_url=None):
             control=True;break
     return {"product_offer_unambiguous":True,"page_product_count":total,"primary_selection":selection,"page_product_name":str(p.get("name",""))[:300],"page_identifiers":ids,"availability":str(o.get("availability",""))[:100],"currency":str(o.get("priceCurrency",""))[:10],"price":str(o.get("price",""))[:40],"price_valid_until":str(o.get("priceValidUntil",""))[:80],"order_control_present":control}
 
+
+def describe_products(body):
+    """Bounded public structured-data diagnostics; never used as approval evidence."""
+    soup=BeautifulSoup(body,"html.parser")
+    refs=[];seen=set()
+    for tag in soup.find_all("script",type="application/ld+json"):
+        try:
+            for node in walk(json.loads(tag.get_text())):
+                if not kind(node,"Product"):
+                    continue
+                key=json.dumps(node,sort_keys=True,ensure_ascii=False)
+                if key in seen:
+                    continue
+                seen.add(key)
+                offers=node.get('offers',[])
+                offers=[offers] if isinstance(offers,dict) else offers
+                refs.append({'identifiers':sorted(identifiers(node))[:8],
+                    'url':str(node.get('url',''))[:300], 'id':str(node.get('@id',''))[:300],
+                    'offer_count':len(offers) if isinstance(offers,list) else None,
+                    'offer_urls':[str(o.get('url',''))[:300] for o in offers[:3] if isinstance(o,dict)] if isinstance(offers,list) else []})
+                if len(refs)>=10:
+                    return refs
+        except (ValueError,TypeError):
+            continue
+    return refs

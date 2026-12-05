@@ -3,7 +3,7 @@ import hashlib, ipaddress, json, re, socket, time
 from urllib.parse import urlparse, urljoin
 from urllib.robotparser import RobotFileParser
 import requests
-from validity_parser import parse
+from validity_parser import parse, describe_products
 from vmdb_feed_neural import call, MODEL, REVISION
 
 UA = "VMDBProductResearch/1.0"
@@ -124,6 +124,7 @@ def probe(url, expected):
     result={"probe_state":state,"http_status":status,"checkout_executed":False,"affiliate_click_executed":False}
     if state=="ok":
         result.update(parse(body,expected,final))
+        result["product_refs"]=describe_products(body)
         result["page_sha256"]=hashlib.sha256(body).hexdigest()
     print(json.dumps(result,ensure_ascii=False))
 
