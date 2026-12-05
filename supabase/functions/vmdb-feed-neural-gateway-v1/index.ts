@@ -24,6 +24,9 @@ Deno.serve(async req=>{
  }else{
  await tx`set local statement_timeout='25s'`;
  }
+ // The embedding anti-join otherwise repeatedly scans the expanded catalog.
+ // EXPLAIN ANALYZE verified the same read with hash joins in 13.67s.
+ if(b.action==="embed_batch")await tx`set local enable_nestloop='off'`;
  if(b.action==="feed_start"){
  await tx`select pg_advisory_xact_lock(846120291)`;
  const [existing]=await tx`select id from affiliate_os_private.linkwise_live_runs_v2 where source_key='programs_all' and http_meta->>'github_run_id'=${runKey} and state='running' limit 1`;
