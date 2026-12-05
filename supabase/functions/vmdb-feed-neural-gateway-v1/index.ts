@@ -16,7 +16,14 @@ Deno.serve(async req=>{
  let b:any;try{const raw=await req.text();if(new TextEncoder().encode(raw).length>2100000)return reply({error:"body_limit"},413);b=JSON.parse(raw);if(!b||typeof b!=="object")throw Error()}catch{return reply({error:"invalid_request"},400)}
  const db=Deno.env.get("SUPABASE_DB_URL");if(!db)return reply({error:"db_missing"},503);const sql=postgres(db,{max:1,prepare:false,connect_timeout:6,ssl:"require"});
  try{const result=await sql.begin(async tx=>{
+ // These two read-only views currently take 32-47s on the production dataset.
+ // Keep their deadline below the worker's 75s HTTP timeout; retain the tighter
+ // transaction deadline for every write, auth boundary and other action.
+ if(b.action==="embed_batch"||b.action==="validity_batch"){
+ await tx`set local statement_timeout='60s'`;
+ }else{
  await tx`set local statement_timeout='25s'`;
+ }
  if(b.action==="feed_start"){
  await tx`select pg_advisory_xact_lock(846120291)`;
  const [existing]=await tx`select id from affiliate_os_private.linkwise_live_runs_v2 where source_key='programs_all' and http_meta->>'github_run_id'=${runKey} and state='running' limit 1`;
@@ -172,5 +179,11 @@ Deno.serve(async req=>{
  return {status:"stored",accepted:inserted.length};
  }
  return {error:"unknown_action"};
- });return reply(result,result.error?400:200)}catch(e){return reply({error:"worker_database_error"},503)}finally{await sql.end({timeout:2})}
+ });return reply(result,result.error?400:200)}catch(e){
+ const candidate=e&&typeof e==="object"&&"code" in e?e.code:undefined;
+ const code=typeof candidate==="string"&&/^[A-Z0-9]{5}$/.test(candidate)?candidate:"unknown";
+ const action=typeof b.action==="string"&&/^[a-z_]{1,40}$/.test(b.action)?b.action:"invalid";
+ console.error(JSON.stringify({event:"vmdb_worker_database_error",action,sqlstate:code}));
+ return reply({error:code==="57014"?"worker_database_timeout":"worker_database_error"},503)
+ }finally{await sql.end({timeout:2})}
 });
