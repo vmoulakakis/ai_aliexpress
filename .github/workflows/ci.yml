@@ -21,6 +21,17 @@ jobs:
           deno-version: v2.x
       - name: Compile Python workers
         run: python -m compileall -q workers
+      - name: Test strict structured-product selection
+        run: |
+          pip install requests==2.32.5 beautifulsoup4==4.13.5
+          PYTHONPATH=workers/vmdb python -m unittest discover -s workers/vmdb -p 'test_validity_parser.py' -v
+      - name: Read-only primary-product canary
+        if: github.event_name == 'pull_request' && github.head_ref == 'fix/primary-product-selector-20261205'
+        timeout-minutes: 2
+        run: >-
+          python workers/vmdb/vmdb_validity.py
+          --probe https://parabita.com/products/klasiko-imipalto-me-peto-kai-plagies-tsepes-012620700309-002
+          --expected-id 012620700309_002_18
       - name: Check worker gateway
         run: deno check --node-modules-dir=auto supabase/functions/ai-aliexpress-worker-gateway/index.ts
       - name: Check direct AliExpress gateway
