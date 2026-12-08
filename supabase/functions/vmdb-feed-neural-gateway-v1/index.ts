@@ -25,7 +25,7 @@ Deno.serve(async req=>{
  await tx`set local statement_timeout='25s'`;
  }
  // Expanded catalog joins can otherwise repeat work under nested loops.
- // Read-only validity_batch probe: same 30 rows in 44.56s under its 60s cap.
+ // Read-only validity_batch probe: 30 rows in 44.56s under its 60s cap.
  // Keep planner settings local; no deadlines, gates or write scope change.
  if(b.action==="embed_batch"||b.action==="embed_commit"||b.action==="validity_batch"){
  await tx`set local enable_nestloop='off'`;
