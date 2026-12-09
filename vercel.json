@@ -1,6 +1,6 @@
 {
   "framework": "nextjs",
-  "installCommand": "npm install && npm --prefix web install",
+  "installCommand": "npm install --package-lock=false && npm --prefix web install",
   "buildCommand": "npm --prefix web run build",
   "outputDirectory": "web/.next"
 }
