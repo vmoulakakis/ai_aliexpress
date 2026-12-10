@@ -1,6 +1,7 @@
 """Bounded VMDB stream and multilingual worker. Never print raw data, URLs or tokens."""
 import json, os, re, sys, time
 from urllib.parse import urlparse
+from linkwise_feed_format import feed_format, snapshot_rows, FeedFormatError
 import requests
 
 GATEWAY = "https://gqpbskssrvpfjtujwezc.supabase.co/functions/v1/vmdb-feed-neural-gateway-v1"
@@ -61,7 +62,7 @@ def finish(action, run_id, state, reason):
         return False
     return True
 
-def download_snapshot(url, path, deadline):
+def download_snapshot(url, path, deadline, fmt="json"):
     """Download one stable local snapshot before slow database writes."""
     import shutil
     max_bytes = min(4 * 1024**3, max(0, shutil.disk_usage(os.path.dirname(path)).free - 1024**3))
@@ -70,7 +71,7 @@ def download_snapshot(url, path, deadline):
             if time.monotonic() >= deadline:
                 raise WorkerError("download_budget")
             with SESSION.get(url, stream=True, allow_redirects=False, timeout=(20, 90),
-                             headers={"Accept": "application/json"}) as response:
+                             headers={"Accept": "text/csv" if fmt=="csv" else "application/json"}) as response:
                 if response.status_code != 200:
                     raise WorkerError("feed_http_" + str(response.status_code))
                 written = 0
@@ -94,8 +95,11 @@ def download_snapshot(url, path, deadline):
     raise WorkerError("feed_transport_exhausted")
 
 def feed():
-    import ijson, tempfile
-    d = call("feed_start")
+    import tempfile
+    slot = os.getenv("LINKWISE_FEED_SLOT", "full")
+    if slot not in ("full","tech"):
+        raise WorkerError("invalid_feed_slot")
+    d = call("feed_start", feed_slot=slot)
     run_id, url = d["run_id"], d["feed_url"]
     state, reason, scanned = "failed", "feed_error", 0
     batch, size = [], 0
@@ -108,41 +112,35 @@ def feed():
             if scanned % 5000 < 200:
                 print(json.dumps({"scanned": scanned, "accepted": result.get("accepted")}), flush=True)
     try:
-        p = urlparse(url)
-        if p.scheme != "https" or p.hostname != "affiliate.linkwi.se" or p.username or p.password:
-            raise WorkerError("invalid_feed_host")
+        fmt = feed_format(url)
         with tempfile.TemporaryDirectory(prefix="vmdb-feed-") as temp:
-            path = os.path.join(temp, "snapshot.json")
-            download_snapshot(url, path, start + 900)
-            with open(path, "rb") as raw:
-                head = raw.read(4096).lstrip()
-                raw.seek(0)
-                if head.startswith(b"["):
-                    prefix = "item"
-                else:
-                    m = re.match(rb'\{\s*"(products|items|data)"\s*:\s*\[', head)
-                    if not m:
-                        raise WorkerError("unsupported_feed_shape")
-                    prefix = m.group(1).decode() + ".item"
-                for item in ijson.items(raw, prefix, use_float=True):
-                    item_bytes = len(json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-                    if item_bytes > 600000:
-                        raise WorkerError("oversized_feed_record")
-                    if batch and (len(batch) >= 150 or size + item_bytes > 1200000):
-                        flush()
-                    batch.append(item)
-                    size += item_bytes
-                    scanned += 1
-                    if time.monotonic() - start > 2400:
-                        flush()
-                        state, reason = "partial", "runtime_budget"
-                        break
-                else:
+            path = os.path.join(temp, "snapshot."+fmt)
+            download_snapshot(url, path, start + 900, fmt)
+            for item in snapshot_rows(path,fmt):
+                if not isinstance(item,dict):
+                    raise WorkerError("invalid_feed_record")
+                item_bytes = len(json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                if item_bytes > 600000:
+                    raise WorkerError("oversized_feed_record")
+                if batch and (len(batch) >= 150 or size + item_bytes > 1200000):
                     flush()
-                    if scanned == 0:
-                        raise WorkerError("empty_feed")
-                    state, reason = "completed", "stream_end"
-    except WorkerError as e:
+                batch.append(item)
+                size += item_bytes
+                scanned += 1
+                if time.monotonic() - start > 2400:
+                    flush()
+                    state, reason = "partial", "runtime_budget"
+                    break
+                if slot=="tech" and scanned>=2000:
+                    flush()
+                    state, reason = "partial", "configured_feed_canary_limit"
+                    break
+            else:
+                flush()
+                if scanned == 0:
+                    raise WorkerError("empty_feed")
+                state, reason = "completed", "stream_end"
+    except (WorkerError, FeedFormatError) as e:
         reason = str(e)
         state = "partial" if reason == "storage_guard" else "failed"
     except Exception as e:

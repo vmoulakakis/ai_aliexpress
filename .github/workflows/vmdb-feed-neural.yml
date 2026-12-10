@@ -1,11 +1,18 @@
 name: VMDB Feed and Multilingual Neural Intelligence
 on:
   workflow_dispatch:
+    inputs:
+      feed_slot:
+        description: 'Select full feed or private configured tech feed (URL is stored in Vault)'
+        type: choice
+        options: [full, tech]
+        default: full
   push:
     branches: [main]
     paths:
       - '.github/workflows/vmdb-feed-neural.yml'
       - 'workers/vmdb/vmdb_feed_neural.py'
+      - 'workers/vmdb/linkwise_feed_format.py'
       - 'workers/vmdb/vmdb_validity.py'
       - 'workers/vmdb/vmdb_demand_rank.py'
       - 'workers/vmdb/vmdb_seller_review.py'
@@ -19,6 +26,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   seller-review:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.feed_slot != 'tech' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -32,6 +40,7 @@ jobs:
       - run: python -m py_compile workers/vmdb/vmdb_seller_review.py
       - run: python workers/vmdb/vmdb_seller_review.py
   demand-ranking:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.feed_slot != 'tech' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -50,7 +59,7 @@ jobs:
       - run: python workers/vmdb/vmdb_demand_rank.py
   embeddings:
     needs: demand-ranking
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.feed_slot != 'tech') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -70,6 +79,8 @@ jobs:
   linkwise-stream:
     needs: embeddings
     if: ${{ always() && !cancelled() }}
+    env:
+      LINKWISE_FEED_SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.feed_slot == 'tech' && 'tech' || 'full' }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -83,7 +94,7 @@ jobs:
       - run: python workers/vmdb/vmdb_feed_neural.py feed
   semantic-validity:
     needs: demand-ranking
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.feed_slot != 'tech') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
