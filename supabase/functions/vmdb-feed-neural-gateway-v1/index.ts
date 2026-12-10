@@ -33,20 +33,24 @@ Deno.serve(async req=>{
  }
  if(b.action==="feed_start"){
  await tx`select pg_advisory_xact_lock(846120291)`;
- const [existing]=await tx`select id from affiliate_os_private.linkwise_live_runs_v2 where source_key='programs_all' and http_meta->>'github_run_id'=${runKey} and state='running' limit 1`;
+ const slot=b.feed_slot??"full";if(!["full","tech"].includes(slot))return {error:"invalid_feed_slot"};
+ const source=slot==="tech"?"configured_feed":"programs_all";
+ const secretName=slot==="tech"?"vmdb_linkwise_tech_feed_url_v1":"socialmarket_linkwise_cd104_full_feed_url_v1";
+ const [existing]=await tx`select id from affiliate_os_private.linkwise_live_runs_v2 where source_key=${source} and http_meta->>'github_run_id'=${runKey} and state='running' limit 1`;
  const [capacity]=await tx`select pg_database_size(current_database())::bigint bytes`;if(Number(capacity.bytes)>450*1024*1024)return {error:"storage_guard"};
- const [sec]=await tx`select decrypted_secret from vault.decrypted_secrets where name='socialmarket_linkwise_cd104_full_feed_url_v1'`;if(!sec?.decrypted_secret)return {error:"feed_missing"};
- const u=new URL(sec.decrypted_secret);if(u.protocol!=="https:"||u.hostname!=="affiliate.linkwi.se"||!u.pathname.startsWith("/feeds/")||!u.pathname.endsWith("/feed.json")||u.username||u.password)return {error:"invalid_feed"};
- let id=existing?.id;if(!id){const [r]=await tx`insert into affiliate_os_private.linkwise_live_runs_v2(source_key,http_meta) values('programs_all',jsonb_build_object('github_run_id',${runKey}::text,'worker','github_stream_v1')) returning id`;id=r.id}
+ const [sec]=await tx`select decrypted_secret from vault.decrypted_secrets where name=${secretName}`;if(!sec?.decrypted_secret)return {error:"feed_missing"};
+ let u:URL;try{u=new URL(sec.decrypted_secret)}catch{return {error:"invalid_feed"}}
+ if(u.protocol!=="https:"||u.hostname!=="affiliate.linkwi.se"||u.port||!u.pathname.startsWith("/feeds/")||!/\/feed\.(json|csv)$/.test(u.pathname)||u.username||u.password||u.hash)return {error:"invalid_feed"};
+ let id=existing?.id;if(!id){const [r]=await tx`insert into affiliate_os_private.linkwise_live_runs_v2(source_key,http_meta) values(${source},jsonb_build_object('github_run_id',${runKey}::text,'worker','github_stream_v2','feed_slot',${slot}::text)) returning id`;id=r.id}
  return {run_id:id,feed_url:sec.decrypted_secret};
  }
  if(b.action==="feed_batch"||b.action==="feed_finish"){
  if(!uuid(b.run_id))return {error:"invalid_run"};
- const [r]=await tx`select id,scanned,accepted,eur_eligible,diagnostics from affiliate_os_private.linkwise_live_runs_v2 where id=${b.run_id} and state='running' and http_meta->>'github_run_id'=${runKey} for update`;if(!r)return {error:"run_not_found"};
+ const [r]=await tx`select id,source_key,scanned,accepted,eur_eligible,diagnostics from affiliate_os_private.linkwise_live_runs_v2 where id=${b.run_id} and state='running' and http_meta->>'github_run_id'=${runKey} for update`;if(!r)return {error:"run_not_found"};
  if(b.action==="feed_finish"){
  const state=b.state==="completed"?"completed":b.state==="partial"?"partial":"failed";const reason=s(b.reason,100).replace(/[^a-z0-9_]/gi,"_")||"worker_exit";
  await tx`update affiliate_os_private.linkwise_live_runs_v2 set state=${state},termination_reason=${reason},finished_at=now(),heartbeat_at=now() where id=${r.id}`;
- await tx`update affiliate_os_private.refresh_state set cycle_id=${r.id},status=${state},cursor_offset=${r.scanned},scanned=${r.scanned},accepted=${r.accepted},snapshot_tag=null,lease_token=null,lease_until=null,last_error=case when ${state}='failed' then ${reason} else null end,updated_at=now(),completed_at=case when ${state}='completed' then now() else null end where id=1 and status<>'running'`;
+ if(r.source_key==="programs_all")await tx`update affiliate_os_private.refresh_state set cycle_id=${r.id},status=${state},cursor_offset=${r.scanned},scanned=${r.scanned},accepted=${r.accepted},snapshot_tag=null,lease_token=null,lease_until=null,last_error=case when ${state}='failed' then ${reason} else null end,updated_at=now(),completed_at=case when ${state}='completed' then now() else null end where id=1 and status<>'running'`;
  return {status:state,scanned:r.scanned,accepted:r.accepted,explicit_eur:r.eur_eligible};
  }
  const offset=Number(b.scanned);if(!Number.isSafeInteger(offset)||offset<0||!Array.isArray(b.rows)||b.rows.length<1||b.rows.length>250)return {error:"invalid_batch"};
@@ -56,19 +60,19 @@ Deno.serve(async req=>{
  const rows=new Map<string,any>(), rejected=new Map<string,any>();let missing=0,eur=0,gateRejected=0,stockRejected=0,expiryRejected=0,routeRejected=0;
  for(const x of b.rows){if(!x||typeof x!=="object"||Array.isArray(x)){missing++;continue}
  const id=s(x.product_id,200),title=s(x.product_name||x.model_name,1000),link=s(x.tracking_url,8192);
- let program=s(x.program_id,30),domain=null,route="route_review";
+ const suppliedProgram=s(x.program_id,30);let program=suppliedProgram,domain=null,route="route_review";
  try{const u=new URL(link);const m=/^\/z\/([1-9][0-9]*)-0\/(CD[0-9]+)\/$/.exec(u.pathname);if(u.protocol==="https:"&&u.hostname==="go.linkwi.se"&&m){program=m[1];const dst=new URL(u.searchParams.get("lnkurl")||"");if(["https:","http:"].includes(dst.protocol)&&!dst.username&&!dst.password){domain=dst.hostname;route=m[2]==="CD104"?"expected_cd104_route":"other_publisher_route"}}}catch{}
- if(!id||!title||!/^\d+$/.test(program)){missing++;continue}
+ if(!id||!title||!/^\d+$/.test(program)||(suppliedProgram&&suppliedProgram!==program)){missing++;continue}
  const available=stock(x.in_stock??x.availability),until=date(x.valid_to),from=date(x.valid_from);
  const routeOK=route==="expected_cd104_route"&&!!domain&&!!link;
  const stockOK=available===true,expiryOK=!!until&&Date.parse(until)>Date.now()&&(!x.valid_from||(!!from&&Date.parse(from)<=Date.now()));
  if(!routeOK||!stockOK||!expiryOK){gateRejected++;if(!routeOK)routeRejected++;if(!stockOK)stockRejected++;if(!expiryOK)expiryRejected++;rejected.set(program+"|"+id,{program_id:program,source_product_id:id,reported_stock:available,valid_to:until,route_state:route,tracking_url:link,merchant_domain:domain});rows.delete(program+"|"+id);continue}
  rejected.delete(program+"|"+id);
  const cur=s(x.currency,10).toUpperCase()||null,pr=price(x.price);if(cur==="EUR"&&pr!==null)eur++;
- rows.set(program+"|"+id,{source_key:"programs_all",program_id:program,source_product_id:id,title,category:s(x.category,500)||null,reported_price:pr,reported_currency:cur,reported_stock:stock(x.in_stock??x.availability),merchant_domain:domain,tracking_url:link,route_state:route,valid_to:date(x.valid_to),raw_payload:tx.json(x),run_id:r.id,observed_at:new Date().toISOString()});
+ rows.set(program+"|"+id,{source_key:r.source_key,program_id:program,source_product_id:id,title,category:s(x.category,500)||null,reported_price:pr,reported_currency:cur,reported_stock:stock(x.in_stock??x.availability),merchant_domain:domain,tracking_url:link,route_state:route,valid_to:date(x.valid_to),raw_payload:tx.json(x),run_id:r.id,observed_at:new Date().toISOString()});
  }
  const rr=[...rows.values()], invalid=[...rejected.values()];
- if(invalid.length)await tx`with bad as(select * from jsonb_to_recordset(${tx.json(invalid)}::jsonb) b(program_id text,source_product_id text,reported_stock boolean,valid_to timestamptz,route_state text,tracking_url text,merchant_domain text)) update affiliate_os_private.linkwise_live_raw_v2 t set reported_stock=b.reported_stock,valid_to=b.valid_to,route_state='gate_rejected',tracking_url=b.tracking_url,merchant_domain=b.merchant_domain from bad b where t.program_id=b.program_id and t.source_product_id=b.source_product_id and t.reported_stock is true and t.valid_to>now() and t.route_state='expected_cd104_route'`;
+ if(invalid.length)await tx`with bad as(select * from jsonb_to_recordset(${tx.json(invalid)}::jsonb) b(program_id text,source_product_id text,reported_stock boolean,valid_to timestamptz,route_state text,tracking_url text,merchant_domain text)) update affiliate_os_private.linkwise_live_raw_v2 t set reported_stock=b.reported_stock,valid_to=b.valid_to,route_state='gate_rejected',tracking_url=b.tracking_url,merchant_domain=b.merchant_domain from bad b where t.source_key=${r.source_key} and t.program_id=b.program_id and t.source_product_id=b.source_product_id and t.reported_stock is true and t.valid_to>now() and t.route_state='expected_cd104_route'`;
  if(rr.length)await tx`insert into affiliate_os_private.linkwise_live_raw_v2 ${tx(rr)} on conflict(source_key,program_id,source_product_id) do update set title=excluded.title,category=excluded.category,reported_price=excluded.reported_price,reported_currency=excluded.reported_currency,reported_stock=excluded.reported_stock,merchant_domain=excluded.merchant_domain,tracking_url=excluded.tracking_url,route_state=excluded.route_state,valid_to=excluded.valid_to,raw_payload=excluded.raw_payload,run_id=excluded.run_id,observed_at=excluded.observed_at`;
  const diag={...(r.diagnostics||{}),identity_rejected:Number(r.diagnostics?.identity_rejected||0)+missing,gate_rejected:Number(r.diagnostics?.gate_rejected||0)+gateRejected,stock_rejected:Number(r.diagnostics?.stock_rejected||0)+stockRejected,validity_rejected:Number(r.diagnostics?.validity_rejected||0)+expiryRejected,route_rejected:Number(r.diagnostics?.route_rejected||0)+routeRejected,duplicate_in_batch:Number(r.diagnostics?.duplicate_in_batch||0)+Math.max(0,b.rows.length-missing-gateRejected-rr.length)};
  await tx`update affiliate_os_private.linkwise_live_runs_v2 set scanned=${offset},accepted=accepted+${rr.length},eur_eligible=eur_eligible+${eur},diagnostics=${tx.json(diag)},heartbeat_at=now() where id=${r.id}`;
