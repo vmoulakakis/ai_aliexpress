@@ -7,6 +7,7 @@ from collections import Counter
 import torch
 from transformers import AutoModel, AutoTokenizer
 from vmdb_feed_neural import call, MODEL, REVISION
+from niche_compat import compatible_niches
 
 def normalize_title(s):
     return " ".join(re.sub(r"[^\w]+"," ",unicodedata.normalize("NFKC",s or "").casefold()).split())
@@ -28,6 +29,7 @@ def main():
         return
     run_id=run["run_id"]
     scanned=0
+    compatibility_rejected=0
     try:
         evidence=run["demand"]
         if not evidence:
@@ -47,6 +49,9 @@ def main():
                     out.append(torch.nn.functional.normalize((v*mask).sum(1)/mask.sum(1).clamp(min=1),p=2,dim=1))
             return torch.cat(out)
         queries=embed(["query: "+str(e["title"])+" | "+str(e["finding"]) for e in evidence])
+        evidence_indices={}
+        for index,e in enumerate(evidence):
+            evidence_indices.setdefault(e["niche_key"],[]).append(index)
         candidates=[]
         cursor=""
         deadline=time.monotonic()+2100
@@ -59,13 +64,23 @@ def main():
             rows=page["rows"]
             if not rows:
                 break
-            vectors=embed(["passage: "+str(r["title"])+" | "+str(r.get("category") or "") for r in rows])
-            values,indices=(vectors@queries.T).max(dim=1)
-            for r,similarity,index in zip(rows,values.tolist(),indices.tolist()):
-                similarity=min(1.,float(similarity))
+            eligible=[]
+            for r in rows:
+                keys=compatible_niches(r.get("title"),r.get("category"))
+                allowed=sorted(i for key in keys for i in evidence_indices.get(key,[]))
+                if allowed:
+                    eligible.append((r,allowed))
+                else:
+                    compatibility_rejected+=1
+            if eligible:
+                vectors=embed(["passage: "+str(r["title"])+" | "+str(r.get("category") or "") for r,_ in eligible])
+                matrix=vectors@queries.T
+            for row_i,(r,allowed) in enumerate(eligible):
+                value,local_index=matrix[row_i,allowed].max(dim=0)
+                similarity=min(1.,float(value.item()))
                 if similarity<.80:
                     continue
-                e=evidence[index]
+                e=evidence[allowed[int(local_index.item())]]
                 new_weight=.15 if r["network"]=="linkwise" else .05
                 # Research priority only. Unknown first-seen has no freshness credit.
                 priority=(1-new_weight)*similarity+new_weight*recency(r.get("first_seen_at"))
@@ -75,7 +90,7 @@ def main():
                     priority+=.02
                 candidates.append((priority,similarity,r,e))
             scanned+=len(rows)
-            print(json.dumps({"scanned":scanned,"above_retrieval_floor":len(candidates)}),flush=True)
+            print(json.dumps({"scanned":scanned,"above_retrieval_floor":len(candidates),"compatibility_rejected":compatibility_rejected}),flush=True)
             nxt=page.get("next_cursor")
             if not nxt:
                 break
@@ -98,7 +113,7 @@ def main():
             if len(selected)>=300:
                 break
         result=call("portfolio_finish",run_id=run_id,state="completed",scanned=scanned,rows=selected)
-        print(json.dumps({"state":result["status"],"scanned":scanned,"selected":result["selected"]}))
+        print(json.dumps({"state":result["status"],"scanned":scanned,"selected":result["selected"],"compatibility_rejected":compatibility_rejected}))
     except Exception as exc:
         try:
             call("portfolio_finish",run_id=run_id,state="failed",scanned=scanned,rows=[],reason=type(exc).__name__)
