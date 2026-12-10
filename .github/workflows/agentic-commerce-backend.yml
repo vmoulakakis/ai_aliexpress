@@ -2,9 +2,7 @@ name: Agentic Commerce Backend
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '41 2 * * *'
-    - cron: '17 14 * * *'
+  # Manual recovery only: missing provider, overlapping sourcing; keep code for controlled testing.
 
 permissions:
   contents: read
